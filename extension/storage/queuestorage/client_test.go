@@ -174,7 +174,7 @@ func TestSegmentRolling(t *testing.T) {
 	require.NoError(t, err)
 	segCount := 0
 	for _, e := range entries {
-		if _, ok := parseSegmentStartIndex(e.Name()); ok {
+		if _, ok := parseSegmentID(e.Name()); ok {
 			segCount++
 		}
 	}
@@ -210,7 +210,7 @@ func TestSegmentGCOnAck(t *testing.T) {
 		entries, _ := os.ReadDir(dir)
 		count := 0
 		for _, e := range entries {
-			if _, ok := parseSegmentStartIndex(e.Name()); ok {
+			if _, ok := parseSegmentID(e.Name()); ok {
 				count++
 			}
 		}
@@ -231,7 +231,7 @@ func TestSegmentGCOnAck(t *testing.T) {
 	assert.GreaterOrEqual(t, finalCount, 1)
 }
 
-func TestMetadataAlwaysInWriteSegment(t *testing.T) {
+func TestReSetMovesKeyToWriteSegment(t *testing.T) {
 	segSize := int64(64 * 1024)
 	dir := t.TempDir()
 	client, err := newQueueClient(zap.NewNop(), dir, segSize, 4, testBBoltOpts())
@@ -239,8 +239,6 @@ func TestMetadataAlwaysInWriteSegment(t *testing.T) {
 	defer func() { require.NoError(t, client.Close(context.Background())) }()
 
 	ctx := context.Background()
-
-	// Write items + metadata causing a roll (8KB × 50 items > 64KB).
 	payload := make([]byte, 8*1024)
 	for i := range 50 {
 		require.NoError(t, client.Batch(ctx,
@@ -249,28 +247,27 @@ func TestMetadataAlwaysInWriteSegment(t *testing.T) {
 		))
 	}
 
-	// The metadata should be readable (it's in the write segment).
 	val, err := client.Get(ctx, "qmv0")
 	require.NoError(t, err)
 	assert.Equal(t, []byte("meta-49"), val)
 
-	// Verify it's in the write segment by checking that the write segment's
-	// bbolt has the "qmv0" key.
+	// Each key lives in exactly one segment: the one the index points at.
 	client.mu.Lock()
-	ws := client.registry.writeSegment()
-	var found bool
-	_ = ws.db.View(func(tx *bbolt.Tx) error {
-		b := tx.Bucket(defaultBucket)
-		if b == nil {
+	defer client.mu.Unlock()
+	r := client.registry
+	require.Greater(t, len(r.segments), 1)
+	copies := 0
+	for _, seg := range r.segments {
+		require.NoError(t, r.ensureOpen(seg, false))
+		_ = seg.db.View(func(tx *bbolt.Tx) error {
+			if tx.Bucket(defaultBucket).Get([]byte("qmv0")) != nil {
+				copies++
+				assert.Same(t, r.index["qmv0"], seg)
+			}
 			return nil
-		}
-		if b.Get([]byte("qmv0")) != nil {
-			found = true
-		}
-		return nil
-	})
-	client.mu.Unlock()
-	assert.True(t, found, "qmv0 must be in the write segment")
+		})
+	}
+	assert.Equal(t, 1, copies, "re-Set must remove the superseded copy")
 }
 
 func TestPersistentQueuePattern(t *testing.T) {
@@ -323,11 +320,12 @@ func TestPersistentQueuePattern(t *testing.T) {
 	require.NoError(t, err)
 	segCount := 0
 	for _, e := range entries {
-		if _, ok := parseSegmentStartIndex(e.Name()); ok {
+		if _, ok := parseSegmentID(e.Name()); ok {
 			segCount++
 		}
 	}
-	assert.Equal(t, 1, segCount, "only write segment should remain after consuming all items")
+	// qmv0 lives in the write segment, or in the previous one right after a roll.
+	assert.LessOrEqual(t, segCount, 2, "consumed segments should be GC'd")
 
 	require.NoError(t, client.Close(ctx))
 }
@@ -415,7 +413,7 @@ func TestSegmentFilename(t *testing.T) {
 	}
 	for _, tt := range tests {
 		assert.Equal(t, tt.expected, segmentFilename(tt.index))
-		idx, ok := parseSegmentStartIndex(tt.expected)
+		idx, ok := parseSegmentID(tt.expected)
 		assert.True(t, ok)
 		assert.Equal(t, tt.index, idx)
 	}
@@ -430,7 +428,7 @@ func TestParseSegmentStartIndex_Invalid(t *testing.T) {
 		"other_file",
 	}
 	for _, name := range invalids {
-		_, ok := parseSegmentStartIndex(name)
+		_, ok := parseSegmentID(name)
 		assert.False(t, ok, "expected %q to be invalid", name)
 	}
 }
@@ -517,14 +515,14 @@ func TestEmptyDirectory(t *testing.T) {
 	require.NoError(t, err)
 	segCount := 0
 	for _, e := range entries {
-		if _, ok := parseSegmentStartIndex(e.Name()); ok {
+		if _, ok := parseSegmentID(e.Name()); ok {
 			segCount++
 		}
 	}
 	assert.Equal(t, 1, segCount)
 
 	// The initial segment should start at index 0.
-	_, exists := parseSegmentStartIndex("seg_00000000000000000000.db")
+	_, exists := parseSegmentID("seg_00000000000000000000.db")
 	assert.True(t, exists)
 	_, err = os.Stat(filepath.Join(dir, "seg_00000000000000000000.db"))
 	assert.NoError(t, err)

@@ -14,7 +14,7 @@ import (
 
 const (
 	defaultSegmentSize     = 64 * 1024 * 1024 // 64 MiB
-	defaultMaxOpenSegments = 3
+	defaultMaxOpenSegments = 0 // unbounded
 	defaultTimeout         = time.Second
 )
 
@@ -32,8 +32,10 @@ type Config struct {
 	// SegmentSize is the maximum bbolt file size (bytes) before rolling to a new segment.
 	SegmentSize int64 `mapstructure:"segment_size,omitempty"`
 
-	// MaxOpenSegments is the maximum number of bbolt files kept open simultaneously.
-	// Minimum 2 (write segment + at least one read segment).
+	// MaxOpenSegments caps how many segment files are mmap'd at once; 0 means unbounded.
+	// A FIFO consumer only keeps the write segment and the segment being drained open,
+	// so the cap matters for random access, where each touched segment stays mapped.
+	// When set, it must be at least 2 (write segment + one read segment).
 	MaxOpenSegments int `mapstructure:"max_open_segments,omitempty"`
 
 	// CreateDirectory auto-creates the directory on start.
@@ -61,8 +63,8 @@ func (cfg *Config) Validate() error {
 		return errors.New("segment_size must be positive")
 	}
 
-	if cfg.MaxOpenSegments < 2 {
-		return errors.New("max_open_segments must be at least 2")
+	if cfg.MaxOpenSegments < 0 || cfg.MaxOpenSegments == 1 {
+		return errors.New("max_open_segments must be 0 (unbounded) or at least 2")
 	}
 
 	if cfg.CreateDirectory {

@@ -16,7 +16,7 @@ import (
 const (
 	segmentFilePrefix = "seg_"
 	segmentFileSuffix = ".db"
-	segmentIndexWidth = 20 // zero-padded decimal digits for uint64
+	segmentIDWidth    = 20 // zero-padded decimal digits for uint64
 )
 
 var (
@@ -27,38 +27,41 @@ var (
 // SetNoPrefetch disables the prefetch optimization (for benchmark comparison).
 func SetNoPrefetch(v bool) { prefetchDisabled = v }
 
-// segment wraps a single bbolt database file representing one slice of the queue.
+// segment wraps a single bbolt database file. Segment IDs increase monotonically
+// in creation order, so the highest ID is always the write segment.
 type segment struct {
-	path       string
-	startIndex uint64
-	db         *bbolt.DB
-	opts       bbolt.Options
-	liveKeys   int64
+	path string
+	id   uint64
+	db   *bbolt.DB
+	opts bbolt.Options
+	// refs is the number of index entries pointing at this segment; 0 means it can be removed.
+	refs int64
+	// removed guards against reopening (and so recreating) a GC'd file.
+	removed bool
 }
 
-func segmentFilename(startIndex uint64) string {
-	return fmt.Sprintf("%s%0*d%s", segmentFilePrefix, segmentIndexWidth, startIndex, segmentFileSuffix)
+func segmentFilename(id uint64) string {
+	return fmt.Sprintf("%s%0*d%s", segmentFilePrefix, segmentIDWidth, id, segmentFileSuffix)
 }
 
-func parseSegmentStartIndex(filename string) (uint64, bool) {
+func parseSegmentID(filename string) (uint64, bool) {
 	if !strings.HasPrefix(filename, segmentFilePrefix) || !strings.HasSuffix(filename, segmentFileSuffix) {
 		return 0, false
 	}
 	body := filename[len(segmentFilePrefix) : len(filename)-len(segmentFileSuffix)]
-	idx, err := strconv.ParseUint(body, 10, 64)
-	return idx, err == nil
+	id, err := strconv.ParseUint(body, 10, 64)
+	return id, err == nil
 }
 
-func createSegment(dir string, startIndex uint64, opts bbolt.Options) (*segment, error) {
-	path := filepath.Join(dir, segmentFilename(startIndex))
-	return openSegment(path, startIndex, opts)
+func createSegment(dir string, id uint64, opts bbolt.Options) (*segment, error) {
+	return openSegment(filepath.Join(dir, segmentFilename(id)), id, opts, false)
 }
 
-func openSegment(path string, startIndex uint64, opts bbolt.Options) (*segment, error) {
-	// Prefetch before Open so freelist reconstruction hits cached pages.
-	info, _ := os.Stat(path)
-	if info != nil {
-		prefetchFile(path, info.Size())
+func openSegment(path string, id uint64, opts bbolt.Options, prefetch bool) (*segment, error) {
+	if prefetch {
+		if info, _ := os.Stat(path); info != nil {
+			prefetchFile(path, info.Size())
+		}
 	}
 	db, err := bbolt.Open(path, 0o600, &opts)
 	if err != nil {
@@ -71,14 +74,7 @@ func openSegment(path string, startIndex uint64, opts bbolt.Options) (*segment, 
 		_ = db.Close()
 		return nil, err
 	}
-	seg := &segment{
-		path:       path,
-		startIndex: startIndex,
-		db:         db,
-		opts:       opts,
-	}
-	seg.liveKeys = seg.countNumericKeys()
-	return seg, nil
+	return &segment{path: path, id: id, db: db, opts: opts}, nil
 }
 
 func (s *segment) close() error {
@@ -90,42 +86,48 @@ func (s *segment) close() error {
 	return err
 }
 
-func (s *segment) reopen() error {
+// reopen opens a closed segment. warm prefetches the file and its B-tree; skip it when
+// the caller only deletes keys, since nothing will read the values.
+func (s *segment) reopen(warm bool) error {
 	if s.db != nil {
 		return nil
 	}
-	// Prefetch BEFORE bbolt.Open so that freelist reconstruction
-	// (NoFreelistSync=true) hits cached pages instead of causing
-	// thousands of individual mmap page faults.
-	prefetchFile(s.path, s.fileSize())
+	if warm {
+		// Prefetch BEFORE bbolt.Open so that freelist reconstruction
+		// (NoFreelistSync=true) hits cached pages instead of causing
+		// thousands of individual mmap page faults.
+		prefetchFile(s.path, s.fileSize())
+	}
 	db, err := bbolt.Open(s.path, 0o600, &s.opts)
 	if err != nil {
 		return err
 	}
 	s.db = db
-	s.warmIndex()
+	if warm {
+		s.warmIndex()
+	}
 	return nil
 }
 
-
-// warmIndex warms only the B-tree structure pages (branch + leaf) without
-// touching overflow data pages. This is ~25 pages (100KB) per segment and
-// ensures subsequent reads only fault on sequential data pages, enabling
-// OS readahead to prefetch multiple items per fault.
+// warmIndex touches only branch/leaf pages so later value reads fault on
+// sequential overflow pages and benefit from OS readahead.
 func (s *segment) warmIndex() {
 	if s.db == nil {
 		return
 	}
-	_ = s.db.View(func(tx *bbolt.Tx) error {
+	_ = s.forEachKey(func([]byte) {})
+}
+
+// forEachKey iterates keys without dereferencing values, so overflow data pages are not faulted in.
+func (s *segment) forEachKey(fn func(k []byte)) error {
+	return s.db.View(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(defaultBucket)
 		if b == nil {
 			return nil
 		}
 		cur := b.Cursor()
 		for k, _ := cur.First(); k != nil; k, _ = cur.Next() {
-			// Iterating keys reads leaf pages (where keys are stored inline)
-			// without faulting in overflow data pages.
-			_ = k[0]
+			fn(k)
 		}
 		return nil
 	})
@@ -141,95 +143,4 @@ func (s *segment) fileSize() int64 {
 		return 0
 	}
 	return info.Size()
-}
-
-func (s *segment) isEmpty() bool {
-	if s.db == nil {
-		return false // can't verify if not open; assume not empty
-	}
-	var hasNumericKey bool
-	_ = s.db.View(func(tx *bbolt.Tx) error {
-		b := tx.Bucket(defaultBucket)
-		if b == nil {
-			return nil
-		}
-		cur := b.Cursor()
-		for k, _ := cur.First(); k != nil; k, _ = cur.Next() {
-			if _, err := strconv.ParseUint(string(k), 10, 64); err == nil {
-				hasNumericKey = true
-				return nil
-			}
-		}
-		return nil
-	})
-	return !hasNumericKey
-}
-
-func (s *segment) countNumericKeys() int64 {
-	if s.db == nil {
-		return 0
-	}
-	var count int64
-	_ = s.db.View(func(tx *bbolt.Tx) error {
-		b := tx.Bucket(defaultBucket)
-		if b == nil {
-			return nil
-		}
-		cur := b.Cursor()
-		for k, _ := cur.First(); k != nil; k, _ = cur.Next() {
-			if _, err := strconv.ParseUint(string(k), 10, 64); err == nil {
-				count++
-			}
-		}
-		return nil
-	})
-	return count
-}
-
-func (s *segment) readNonNumericKeys() map[string][]byte {
-	if s.db == nil {
-		return nil
-	}
-	result := make(map[string][]byte)
-	_ = s.db.View(func(tx *bbolt.Tx) error {
-		b := tx.Bucket(defaultBucket)
-		if b == nil {
-			return nil
-		}
-		cur := b.Cursor()
-		for k, v := cur.First(); k != nil; k, v = cur.Next() {
-			if _, err := strconv.ParseUint(string(k), 10, 64); err != nil {
-				valCopy := make([]byte, len(v))
-				copy(valCopy, v)
-				result[string(k)] = valCopy
-			}
-		}
-		return nil
-	})
-	return result
-}
-
-func (s *segment) maxNumericKey() (uint64, bool) {
-	if s.db == nil {
-		return 0, false
-	}
-	var maxKey uint64
-	found := false
-	_ = s.db.View(func(tx *bbolt.Tx) error {
-		b := tx.Bucket(defaultBucket)
-		if b == nil {
-			return nil
-		}
-		cur := b.Cursor()
-		for k, _ := cur.First(); k != nil; k, _ = cur.Next() {
-			if idx, err := strconv.ParseUint(string(k), 10, 64); err == nil {
-				if !found || idx > maxKey {
-					maxKey = idx
-					found = true
-				}
-			}
-		}
-		return nil
-	})
-	return maxKey, found
 }

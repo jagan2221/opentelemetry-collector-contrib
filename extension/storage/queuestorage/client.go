@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"sync"
 
 	"go.etcd.io/bbolt"
@@ -18,14 +17,28 @@ import (
 	"go.uber.org/zap"
 )
 
+// segmentRegistry owns the segment files and the key -> segment index.
+//
+// Every Set goes to the write segment (highest id); a re-Set also deletes the copy in
+// the older segment. The index is authoritative: a segment is removed once no index
+// entry points at it, so leftover data never pins a file. Commit order keeps the index
+// from ever pointing at data that isn't there:
+//   - write segment data, then index (a crash leaves unindexed keys in the write
+//     segment, repaired by reconcileWriteSegment);
+//   - index, then older segment data (a crash leaves unreferenced data, removed with its file).
 type segmentRegistry struct {
-	dir          string
-	segments     []*segment
-	bboltOpts    bbolt.Options
-	segmentSize  int64
-	maxOpen      int
-	openList     []*segment
-	nextWriteIdx uint64
+	logger      *zap.Logger
+	dir         string
+	segments    []*segment // sorted by id; last is the write segment
+	byID        map[uint64]*segment
+	bboltOpts   bbolt.Options
+	segmentSize int64
+	maxOpen     int // 0 = unbounded
+	openList    []*segment // LRU, most recent first
+
+	index    map[string]*segment
+	keyBytes int64 // sum of indexed key lengths, for the compaction heuristic
+	meta     *metaStore
 }
 
 type queueClient struct {
@@ -41,107 +54,224 @@ var (
 )
 
 func newQueueClient(logger *zap.Logger, dir string, segSize int64, maxOpen int, opts bbolt.Options) (*queueClient, error) {
-	reg, err := initRegistry(dir, segSize, maxOpen, opts)
+	reg, err := initRegistry(logger, dir, segSize, maxOpen, opts)
 	if err != nil {
 		return nil, err
 	}
 	return &queueClient{logger: logger, registry: reg}, nil
 }
 
-func initRegistry(dir string, segmentSize int64, maxOpen int, opts bbolt.Options) (*segmentRegistry, error) {
+func initRegistry(logger *zap.Logger, dir string, segmentSize int64, maxOpen int, opts bbolt.Options) (*segmentRegistry, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
-
-	var startIndices []uint64
+	var ids []uint64
+	metaExisted := false
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
 		}
-		if idx, ok := parseSegmentStartIndex(entry.Name()); ok {
-			startIndices = append(startIndices, idx)
+		if entry.Name() == metaFilename {
+			metaExisted = true
+		}
+		if id, ok := parseSegmentID(entry.Name()); ok {
+			ids = append(ids, id)
 		}
 	}
-	sort.Slice(startIndices, func(i, j int) bool { return startIndices[i] < startIndices[j] })
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 
 	r := &segmentRegistry{
+		logger:      logger,
 		dir:         dir,
+		byID:        make(map[uint64]*segment),
 		bboltOpts:   opts,
 		segmentSize: segmentSize,
 		maxOpen:     maxOpen,
+		index:       make(map[string]*segment),
+	}
+	if r.meta, err = openMetaStore(dir, opts); err != nil {
+		return nil, err
 	}
 
-	if len(startIndices) == 0 {
+	if len(ids) == 0 {
 		seg, err := createSegment(dir, 0, opts)
 		if err != nil {
+			_ = r.meta.close()
 			return nil, err
 		}
-		r.segments = []*segment{seg}
+		r.addSegment(seg)
 		r.openList = []*segment{seg}
-		r.nextWriteIdx = 0
+		// Index entries can't point anywhere: drop them.
+		if err := r.loadIndex(true); err != nil {
+			_ = r.closeAll()
+			return nil, err
+		}
 		return r, nil
 	}
 
-	// Create closed stubs for all segments except the last (write segment).
-	for _, idx := range startIndices[:len(startIndices)-1] {
-		path := filepath.Join(dir, segmentFilename(idx))
-		r.segments = append(r.segments, &segment{path: path, startIndex: idx, opts: opts})
+	for _, id := range ids[:len(ids)-1] {
+		r.addSegment(&segment{path: filepath.Join(dir, segmentFilename(id)), id: id, opts: opts})
 	}
-
-	// Open only the write segment.
-	lastIdx := startIndices[len(startIndices)-1]
-	writeSeg, err := openSegment(filepath.Join(dir, segmentFilename(lastIdx)), lastIdx, opts)
+	lastID := ids[len(ids)-1]
+	ws, err := openSegment(filepath.Join(dir, segmentFilename(lastID)), lastID, opts, true)
 	if err != nil {
+		_ = r.meta.close()
 		return nil, err
 	}
-	r.segments = append(r.segments, writeSeg)
-	r.openList = []*segment{writeSeg}
+	r.addSegment(ws)
+	r.openList = []*segment{ws}
 
-	if maxKey, found := writeSeg.maxNumericKey(); found {
-		r.nextWriteIdx = maxKey + 1
-	} else {
-		r.nextWriteIdx = lastIdx
+	if err := r.loadIndex(metaExisted); err != nil {
+		_ = r.closeAll()
+		return nil, err
 	}
-
 	return r, nil
+}
+
+func (r *segmentRegistry) addSegment(seg *segment) {
+	r.segments = append(r.segments, seg)
+	r.byID[seg.id] = seg
+}
+
+func (r *segmentRegistry) loadIndex(metaExisted bool) error {
+	if metaExisted {
+		var stale []string
+		if err := r.meta.forEach(func(key string, id uint64) {
+			if seg, ok := r.byID[id]; ok {
+				r.setIndex(key, seg)
+			} else {
+				stale = append(stale, key)
+			}
+		}); err != nil {
+			return err
+		}
+		if err := r.meta.apply(nil, stale); err != nil {
+			return err
+		}
+		if err := r.reconcileWriteSegment(); err != nil {
+			return err
+		}
+	} else if err := r.rebuildIndexFromSegments(); err != nil {
+		// No meta.db: directory from before the index existed, or the file was lost.
+		return err
+	}
+	r.gcUnreferenced()
+	return r.maybeCompactMeta()
+}
+
+// reconcileWriteSegment repairs the index after a crash between a write-segment commit
+// and the matching index commit. Sets only ever land in the write segment, so scanning
+// its keys (bounded by segment_size) finds every unindexed write.
+func (r *segmentRegistry) reconcileWriteSegment() error {
+	ws := r.writeSegment()
+	inWS := make(map[string]struct{})
+	if err := ws.forEachKey(func(k []byte) { inWS[string(k)] = struct{}{} }); err != nil {
+		return err
+	}
+	puts := make(map[string]uint64)
+	var dels []string
+	for k := range inWS {
+		// The write segment is newest, so its copy wins over any older one.
+		if r.index[k] != ws {
+			r.setIndex(k, ws)
+			puts[k] = ws.id
+		}
+	}
+	for k, seg := range r.index {
+		if seg != ws {
+			continue
+		}
+		if _, ok := inWS[k]; !ok {
+			r.unsetIndex(k)
+			dels = append(dels, k)
+		}
+	}
+	if len(puts) > 0 || len(dels) > 0 {
+		r.logger.Info("queue_storage: repaired index after unclean shutdown",
+			zap.Int("added", len(puts)), zap.Int("removed", len(dels)))
+	}
+	return r.meta.apply(puts, dels)
+}
+
+func (r *segmentRegistry) rebuildIndexFromSegments() error {
+	r.logger.Info("queue_storage: building index from segment files", zap.Int("segments", len(r.segments)))
+	puts := make(map[string]uint64)
+	for _, seg := range r.segments {
+		if err := r.ensureOpen(seg, false); err != nil {
+			return err
+		}
+		// Iterating in id order makes the newest copy of a duplicated key win.
+		if err := seg.forEachKey(func(kb []byte) {
+			k := string(kb)
+			r.setIndex(k, seg)
+			puts[k] = seg.id
+		}); err != nil {
+			return err
+		}
+	}
+	return r.meta.apply(puts, nil)
+}
+
+func (r *segmentRegistry) gcUnreferenced() {
+	for _, seg := range append([]*segment(nil), r.segments...) {
+		r.gcIfUnreferenced(seg)
+	}
+}
+
+func (r *segmentRegistry) gcIfUnreferenced(seg *segment) bool {
+	if seg == r.writeSegment() || seg.removed || seg.refs > 0 {
+		return false
+	}
+	if err := r.removeSegment(seg); err != nil {
+		r.logger.Warn("queue_storage: segment GC failed", zap.String("path", seg.path), zap.Error(err))
+	}
+	return true
+}
+
+func (r *segmentRegistry) setIndex(k string, seg *segment) {
+	old, ok := r.index[k]
+	if ok {
+		if old == seg {
+			return
+		}
+		old.refs--
+	} else {
+		r.keyBytes += int64(len(k))
+	}
+	seg.refs++
+	r.index[k] = seg
+}
+
+func (r *segmentRegistry) unsetIndex(k string) {
+	if old, ok := r.index[k]; ok {
+		old.refs--
+		r.keyBytes -= int64(len(k))
+		delete(r.index, k)
+	}
 }
 
 func (r *segmentRegistry) writeSegment() *segment {
 	return r.segments[len(r.segments)-1]
 }
 
-func (r *segmentRegistry) routeRead(keyIdx uint64) *segment {
-	lo, hi := 0, len(r.segments)-1
-	result := hi
-	for lo <= hi {
-		mid := (lo + hi) / 2
-		if r.segments[mid].startIndex <= keyIdx {
-			result = mid
-			lo = mid + 1
-		} else {
-			hi = mid - 1
-		}
+func (r *segmentRegistry) ensureOpen(seg *segment, warm bool) error {
+	if seg.removed {
+		return errors.New("queue_storage: segment was removed")
 	}
-	return r.segments[result]
-}
-
-func (r *segmentRegistry) ensureOpen(seg *segment) error {
 	if seg.isOpen() {
 		r.touchLRU(seg)
 		return nil
 	}
-	// Evict if at capacity.
-	if len(r.openList) >= r.maxOpen {
-		evict := r.lruEvictCandidate()
-		if evict != nil {
+	if r.maxOpen > 0 && len(r.openList) >= r.maxOpen {
+		if evict := r.lruEvictCandidate(); evict != nil {
 			if err := evict.close(); err != nil {
 				return err
 			}
 			r.removeFromOpenList(evict)
 		}
 	}
-	if err := seg.reopen(); err != nil {
+	if err := seg.reopen(warm); err != nil {
 		return err
 	}
 	r.openList = append([]*segment{seg}, r.openList...)
@@ -173,82 +303,74 @@ func (r *segmentRegistry) removeFromOpenList(seg *segment) {
 }
 
 func (r *segmentRegistry) rollIfNeeded() error {
-	ws := r.writeSegment()
-	if ws.liveKeys == 0 {
-		return nil // don't roll an empty segment
-	}
-	if ws.fileSize() < r.segmentSize {
+	old := r.writeSegment()
+	if old.refs == 0 || old.fileSize() < r.segmentSize {
 		return nil
 	}
-
-	// Read metadata (non-numeric keys) from current write segment to migrate.
-	metaKeys := ws.readNonNumericKeys()
-
-	newSeg, err := createSegment(r.dir, r.nextWriteIdx, r.bboltOpts)
+	newSeg, err := createSegment(r.dir, old.id+1, r.bboltOpts)
 	if err != nil {
 		return err
 	}
-
-	// Migrate metadata to the new write segment.
-	if len(metaKeys) > 0 {
-		var ops []*storage.Operation
-		for k, v := range metaKeys {
-			ops = append(ops, storage.SetOperation(k, v))
-		}
-		if err := execBatch(newSeg.db, ops); err != nil {
-			_ = newSeg.close()
-			_ = os.Remove(newSeg.path)
-			return err
-		}
-	}
-
-	r.segments = append(r.segments, newSeg)
+	r.addSegment(newSeg)
 	r.openList = append([]*segment{newSeg}, r.openList...)
-	// Evict if over capacity.
-	for len(r.openList) > r.maxOpen {
-		evict := r.lruEvictCandidate()
-		if evict == nil {
-			break
-		}
-		_ = evict.close()
-		r.removeFromOpenList(evict)
+	// A full but fully-consumed write segment can go right away.
+	if r.gcIfUnreferenced(old) {
+		return r.maybeCompactMeta()
 	}
-	return nil
+	// Nothing reads a just-rolled segment until the consumer reaches it, so unmap it now
+	// rather than leaving it to the cap; with no cap it would otherwise stay mapped.
+	r.removeFromOpenList(old)
+	return old.close()
 }
 
-func (r *segmentRegistry) gcSegment(seg *segment) error {
-	if seg == r.writeSegment() {
-		return nil
-	}
-	if seg.liveKeys > 0 {
-		return nil
-	}
-	// Double-check with bbolt scan.
-	if seg.isOpen() && !seg.isEmpty() {
+func (r *segmentRegistry) removeSegment(seg *segment) error {
+	if seg == r.writeSegment() || seg.removed {
 		return nil
 	}
 	r.removeFromOpenList(seg)
 	_ = seg.close()
-	if err := os.Remove(seg.path); err != nil && !os.IsNotExist(err) {
-		return err
-	}
+	seg.removed = true
+	delete(r.byID, seg.id)
 	for i, s := range r.segments {
 		if s == seg {
 			r.segments = append(r.segments[:i], r.segments[i+1:]...)
 			break
 		}
 	}
+	if err := os.Remove(seg.path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// maybeCompactMeta rewrites meta.db once it is much larger than the live index needs,
+// e.g. after a large queue drains. bbolt never shrinks a file on its own.
+func (r *segmentRegistry) maybeCompactMeta() error {
+	size := r.meta.fileSize()
+	if size < metaCompactMinSize {
+		return nil
+	}
+	live := r.keyBytes + int64(len(r.index))*metaEntryOverhead
+	if size < live*metaCompactRatio {
+		return nil
+	}
+	if err := r.meta.compact(r.index); err != nil {
+		return err
+	}
+	r.logger.Debug("queue_storage: compacted index",
+		zap.Int64("before_bytes", size), zap.Int64("after_bytes", r.meta.fileSize()), zap.Int("keys", len(r.index)))
 	return nil
 }
 
 func (r *segmentRegistry) closeAll() error {
 	var errs []error
 	for _, seg := range r.segments {
-		if seg.isOpen() {
-			if err := seg.close(); err != nil {
-				errs = append(errs, err)
-			}
+		if err := seg.close(); err != nil {
+			errs = append(errs, err)
 		}
+	}
+	if r.meta != nil {
+		errs = append(errs, r.meta.close())
 	}
 	return errors.Join(errs...)
 }
@@ -278,107 +400,168 @@ func (c *queueClient) Batch(_ context.Context, ops ...*storage.Operation) error 
 	if c.closed {
 		return errors.New("storage is closed")
 	}
-
 	return c.batchLocked(ops...)
+}
+
+type segGroup struct {
+	seg  *segment
+	ops  []*storage.Operation
+	warm bool
 }
 
 func (c *queueClient) batchLocked(ops ...*storage.Operation) error {
 	if len(ops) == 0 {
 		return nil
 	}
-
 	r := c.registry
+	ws := r.writeSegment()
 
-	// Group operations by target segment.
-	type segGroup struct {
-		seg *segment
-		ops []*storage.Operation
+	// Route against a pending view so later ops in the batch see earlier ones.
+	view := make(map[string]*segment) // nil value = deleted by this batch
+	lookup := func(k string) *segment {
+		if seg, ok := view[k]; ok {
+			return seg
+		}
+		return r.index[k]
 	}
-	var groups []segGroup
-	segIndex := make(map[*segment]int)
+	var groups []*segGroup
+	groupOf := make(map[*segment]*segGroup)
+	add := func(seg *segment, op *storage.Operation) {
+		g := groupOf[seg]
+		if g == nil {
+			g = &segGroup{seg: seg}
+			groupOf[seg] = g
+			if seg == ws {
+				groups = append([]*segGroup{g}, groups...)
+			} else {
+				groups = append(groups, g)
+			}
+		}
+		g.warm = g.warm || op.Type == storage.Get
+		g.ops = append(g.ops, op)
+	}
 
 	for _, op := range ops {
-		target := c.routeOp(op)
-		if idx, ok := segIndex[target]; ok {
-			groups[idx].ops = append(groups[idx].ops, op)
-		} else {
-			segIndex[target] = len(groups)
-			groups = append(groups, segGroup{seg: target, ops: []*storage.Operation{op}})
-		}
-	}
-
-	// Execute write-segment group first for atomicity of Offer operations.
-	ws := r.writeSegment()
-	for i, g := range groups {
-		if g.seg == ws && i != 0 {
-			groups[0], groups[i] = groups[i], groups[0]
-			break
-		}
-	}
-
-	for _, g := range groups {
-		if err := r.ensureOpen(g.seg); err != nil {
-			return err
-		}
-		if err := execBatch(g.seg.db, g.ops); err != nil {
-			return err
-		}
-		// Update liveKeys counters.
-		for _, op := range g.ops {
-			if _, isNumeric := parseUint64Key(op.Key); !isNumeric {
+		switch op.Type {
+		case storage.Set:
+			if old := lookup(op.Key); old != nil && old != ws {
+				// Ordered after any earlier Get of this key in the old segment.
+				add(old, storage.DeleteOperation(op.Key))
+			}
+			add(ws, op)
+			view[op.Key] = ws
+		case storage.Get:
+			seg := lookup(op.Key)
+			if seg == nil {
+				op.Value = nil
 				continue
 			}
-			switch op.Type {
-			case storage.Set:
-				g.seg.liveKeys++
-			case storage.Delete:
-				g.seg.liveKeys--
-				if g.seg.liveKeys < 0 {
-					g.seg.liveKeys = 0
-				}
+			add(seg, op)
+		case storage.Delete:
+			if seg := lookup(op.Key); seg != nil {
+				add(seg, op)
+				view[op.Key] = nil
 			}
+		default:
+			return errors.New("wrong operation type")
 		}
 	}
 
-	// GC empty non-write segments.
+	// 1. Write segment data. A failure here leaves no trace: the transaction rolls back.
+	if len(groups) > 0 && groups[0].seg == ws {
+		if err := execGroup(groups[0]); err != nil {
+			return err
+		}
+		groups = groups[1:]
+	}
+
+	// 2. Index, in memory and in meta.db.
+	puts := make(map[string]uint64)
+	var dels []string
+	for k, seg := range view {
+		if seg == nil {
+			if _, ok := r.index[k]; ok {
+				r.unsetIndex(k)
+				dels = append(dels, k)
+			}
+		} else if r.index[k] != seg {
+			r.setIndex(k, seg)
+			puts[k] = seg.id
+		}
+	}
+	if err := r.meta.apply(puts, dels); err != nil {
+		return err
+	}
+
+	// 3. Older segments: reads, deletes and removal of superseded copies. If one fails the
+	// index already moved on, so its leftover data is unreferenced and goes with its file.
+	var openedForWrite []*segment
 	for _, g := range groups {
-		if g.seg != ws && g.seg.liveKeys <= 0 {
-			if err := r.gcSegment(g.seg); err != nil {
-				c.logger.Warn("segment GC failed", zap.String("path", g.seg.path), zap.Error(err))
-			}
+		wasOpen := g.seg.isOpen()
+		if err := r.ensureOpen(g.seg, g.warm); err != nil {
+			return err
+		}
+		if !wasOpen && !g.warm {
+			openedForWrite = append(openedForWrite, g.seg)
+		}
+		if err := execGroup(g); err != nil {
+			return err
 		}
 	}
 
-	// Roll write segment if it exceeds size limit.
-	if err := r.rollIfNeeded(); err != nil {
-		c.logger.Warn("segment roll failed", zap.Error(err))
+	gcd := false
+	for _, g := range groups {
+		gcd = r.gcIfUnreferenced(g.seg) || gcd
 	}
-
+	// A segment opened only to delete keys (e.g. a superseded qmv0 copy) has no reader
+	// waiting on it; close it again so an uncapped registry doesn't keep it mapped.
+	for _, seg := range openedForWrite {
+		if !seg.removed && seg != r.writeSegment() {
+			r.removeFromOpenList(seg)
+			_ = seg.close()
+		}
+	}
+	if gcd {
+		if err := r.maybeCompactMeta(); err != nil {
+			c.logger.Warn("queue_storage: index compaction failed", zap.Error(err))
+		}
+	}
+	if err := r.rollIfNeeded(); err != nil {
+		c.logger.Warn("queue_storage: segment roll failed", zap.Error(err))
+	}
 	return nil
 }
 
-func (c *queueClient) routeOp(op *storage.Operation) *segment {
-	r := c.registry
-	switch op.Type {
-	case storage.Set:
-		// All writes go to the write segment.
-		if idx, ok := parseUint64Key(op.Key); ok {
-			if idx+1 > r.nextWriteIdx {
-				r.nextWriteIdx = idx + 1
+func execGroup(g *segGroup) error {
+	return normalizeStorageError(g.seg.db.Update(func(tx *bbolt.Tx) error {
+		bucket := tx.Bucket(defaultBucket)
+		if bucket == nil {
+			return errors.New("storage not initialized")
+		}
+		for _, op := range g.ops {
+			switch op.Type {
+			case storage.Get:
+				if v := bucket.Get([]byte(op.Key)); v != nil {
+					op.Value = make([]byte, len(v))
+					copy(op.Value, v)
+				} else {
+					op.Value = nil
+				}
+			case storage.Set:
+				if err := bucket.Put([]byte(op.Key), op.Value); err != nil {
+					return err
+				}
+			case storage.Delete:
+				if err := bucket.Delete([]byte(op.Key)); err != nil {
+					return err
+				}
 			}
 		}
-		return r.writeSegment()
-	case storage.Get, storage.Delete:
-		if idx, ok := parseUint64Key(op.Key); ok {
-			return r.routeRead(idx)
-		}
-		return r.writeSegment()
-	default:
-		return r.writeSegment()
-	}
+		return nil
+	}))
 }
 
-// Walk implements storage.Walker — iterates all segments in startIndex order.
+// Walk implements storage.Walker — iterates all segments in id order.
 func (c *queueClient) Walk(ctx context.Context, fn storage.WalkFunc) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -391,13 +574,13 @@ func (c *queueClient) Walk(ctx context.Context, fn storage.WalkFunc) error {
 		return errors.New("storage is closed")
 	}
 
+	r := c.registry
 	var collectedOps []*storage.Operation
-
-	for _, seg := range c.registry.segments {
+	for _, seg := range append([]*segment(nil), r.segments...) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := c.registry.ensureOpen(seg); err != nil {
+		if err := r.ensureOpen(seg, true); err != nil {
 			return err
 		}
 
@@ -412,19 +595,21 @@ func (c *queueClient) Walk(ctx context.Context, fn storage.WalkFunc) error {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
+				if r.index[string(k)] != seg {
+					continue // unreferenced copy left behind by a crash
+				}
 				valueCopy := make([]byte, len(v))
 				copy(valueCopy, v)
 
 				ops, err := fn(string(k), valueCopy)
+				collectedOps = append(collectedOps, ops...)
 				if errors.Is(err, storage.SkipAll) {
-					collectedOps = append(collectedOps, ops...)
 					stopped = true
 					return nil
 				}
 				if err != nil {
 					return err
 				}
-				collectedOps = append(collectedOps, ops...)
 			}
 			return nil
 		})
@@ -436,7 +621,6 @@ func (c *queueClient) Walk(ctx context.Context, fn storage.WalkFunc) error {
 		}
 	}
 
-	// Apply collected operations.
 	return c.batchLocked(collectedOps...)
 }
 
@@ -451,48 +635,9 @@ func (c *queueClient) Close(_ context.Context) error {
 	return c.registry.closeAll()
 }
 
-// --- helpers ---
-
-func execBatch(db *bbolt.DB, ops []*storage.Operation) error {
-	return normalizeStorageError(db.Update(func(tx *bbolt.Tx) error {
-		bucket := tx.Bucket(defaultBucket)
-		if bucket == nil {
-			return errors.New("storage not initialized")
-		}
-		for _, op := range ops {
-			switch op.Type {
-			case storage.Get:
-				v := bucket.Get([]byte(op.Key))
-				if v != nil {
-					op.Value = make([]byte, len(v))
-					copy(op.Value, v)
-				} else {
-					op.Value = nil
-				}
-			case storage.Set:
-				if err := bucket.Put([]byte(op.Key), op.Value); err != nil {
-					return err
-				}
-			case storage.Delete:
-				if err := bucket.Delete([]byte(op.Key)); err != nil {
-					return err
-				}
-			default:
-				return errors.New("wrong operation type")
-			}
-		}
-		return nil
-	}))
-}
-
 func normalizeStorageError(err error) error {
 	if errors.Is(err, berrors.ErrMaxSizeReached) {
 		return storage.ErrStorageFull
 	}
 	return err
-}
-
-func parseUint64Key(key string) (uint64, bool) {
-	idx, err := strconv.ParseUint(key, 10, 64)
-	return idx, err == nil
 }
