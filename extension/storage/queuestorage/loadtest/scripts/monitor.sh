@@ -1,7 +1,8 @@
 #!/bin/bash
 # monitor.sh — Real-time performance monitoring for queuestorage integration test
-# Usage: ./monitor.sh [pid]
-#   If pid not provided, auto-detects otelcol-queuestorage-linux process
+# Usage: ./monitor.sh [pid] [queue_dir]
+#   pid defaults to the running otelcol-queuestorage-linux process
+#   queue_dir defaults to $QUEUE_DIR or /home/ubuntu/loadtest/queue
 
 set -u
 
@@ -11,7 +12,7 @@ if [ -z "$PID" ]; then
     exit 1
 fi
 
-QUEUE_DIR="/tmp/queue_storage_test"
+QUEUE_DIR=${2:-${QUEUE_DIR:-/home/ubuntu/loadtest/queue}}
 DEVICE=$(df "$QUEUE_DIR" 2>/dev/null | tail -1 | awk '{print $1}' | sed 's|/dev/||')
 # Fallback: try to find the root device
 if [ -z "$DEVICE" ] || [ ! -f "/sys/block/${DEVICE}/stat" ]; then

@@ -167,6 +167,4 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
 
-replace github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/queuestorage v0.158.0 => ../extension/storage/queuestorage
-
-replace github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/queuestorage => ./extension/storage/queuestorage
+replace github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/queuestorage v0.158.0 => ../..

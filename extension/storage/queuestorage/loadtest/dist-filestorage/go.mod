@@ -167,6 +167,4 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
 
-replace github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/filestorage v0.158.0 => ../extension/storage/filestorage
-
-replace github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/filestorage => ./extension/storage/filestorage
+replace github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/filestorage v0.158.0 => ../../../filestorage

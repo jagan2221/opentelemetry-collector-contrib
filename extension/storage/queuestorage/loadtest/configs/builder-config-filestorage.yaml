@@ -1,7 +1,7 @@
 dist:
-  name: otelcol-queuestorage
-  description: Collector with queue_storage for integration testing
-  output_path: ./dist-queuestorage
+  name: otelcol-filestorage
+  description: Collector with file_storage for integration testing (baseline)
+  output_path: ./dist-filestorage
   version: 0.158.0-dev
 
 receivers:
@@ -12,8 +12,8 @@ exporters:
   - gomod: go.opentelemetry.io/collector/exporter/debugexporter v0.158.1-0.20260805181402-19664a7b14af
 
 extensions:
-  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/queuestorage v0.158.0
-    path: ./extension/storage/queuestorage
+  - gomod: github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/filestorage v0.158.0
+    path: ../../filestorage
 
 providers:
   - gomod: go.opentelemetry.io/collector/confmap/provider/fileprovider v1.64.1-0.20260805181402-19664a7b14af
@@ -21,4 +21,4 @@ providers:
   - gomod: go.opentelemetry.io/collector/confmap/provider/yamlprovider v1.64.1-0.20260805181402-19664a7b14af
 
 replaces:
-  - github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/queuestorage => ./extension/storage/queuestorage
+  - github.com/open-telemetry/opentelemetry-collector-contrib/extension/storage/filestorage => ../../../filestorage
